@@ -6,6 +6,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <string.h>
+#include <getopt.h>
 
 #include <uv.h>
 
@@ -40,7 +42,8 @@ void error_exit(ScmObj c)
     Scm_Exit(1);
 }
 
-struct sockaddr_in addr;
+static const char *listen_host = "0.0.0.0";
+static int listen_port = DEFAULT_PORT;
 
 typedef struct {
     uv_write_t req;
@@ -225,16 +228,25 @@ int start_main_loop()
     uv_tcp_t server;
     uv_tcp_init(loop, &server);
 
-    uv_ip4_addr("0.0.0.0", DEFAULT_PORT, &addr);
-
-    uv_tcp_bind(&server, (const struct sockaddr*)&addr, 0);
-    int r = uv_listen((uv_stream_t*) &server, DEFAULT_BACKLOG, on_new_connection);
+    struct sockaddr_storage addr;
+    int r = uv_ip4_addr(listen_host, listen_port, (struct sockaddr_in*)&addr);
+    if (r) r = uv_ip6_addr(listen_host, listen_port, (struct sockaddr_in6*)&addr);
+    if (r) {
+        Scm_Printf(SCM_CURERR, "Invalid host %s: %s\n", listen_host, uv_strerror(r));
+        return 1;
+    }
+    r = uv_tcp_bind(&server, (const struct sockaddr*)&addr, 0);
+    if (r) {
+        Scm_Printf(SCM_CURERR, "Bind error %s\n", uv_strerror(r));
+        return 1;
+    }
+    r = uv_listen((uv_stream_t*) &server, DEFAULT_BACKLOG, on_new_connection);
     if (r) {
         Scm_Printf(SCM_CURERR, "Listen error %s\n", uv_strerror(r));
         return 1;
     }
-    Scm_Printf(SCM_CURERR, "%s: starting server on port %d\n",
-               __FUNCTION__, DEFAULT_PORT);
+    Scm_Printf(SCM_CURERR, "%s: starting server on %s:%d\n",
+               __FUNCTION__, listen_host, listen_port);
 
     return uv_run(loop, UV_RUN_DEFAULT);
 }
@@ -257,16 +269,18 @@ void load_violet_module()
     SCM_DEFINE(violet_mod, "*violet-version*", SCM_MAKE_STR(VERSION));
 }
 
-void load_script(int argc, char **argv) {
+static void usage(const char *prog) {
+    Scm_Printf(SCM_CURERR,
+               "usage: %s [--host HOST] [--port PORT] infile\n"
+               "  --host HOST  address to bind (default 0.0.0.0)\n"
+               "  --port PORT  port to listen on (default %d)\n",
+               prog, DEFAULT_PORT);
+}
+
+void load_script(const char *infile) {
     ScmLoadPacket lpak;
 
-    if (argc < 1) {
-        Scm_Printf(SCM_CURERR, "usage: %s infile\n", argv[0]);
-        Scm_Exit(1);
-    }
-
     Scm_AddLoadPath(".", 0);
-    const char *infile = argv[1];
     if (Scm_Load(infile, 0, &lpak) < 0) {
         error_exit(lpak.exception);
     }
@@ -280,11 +294,43 @@ void init_violet() {
 }
 
 int main(int argc, char **argv) {
+    static struct option long_options[] = {
+        { "host", required_argument, NULL, 'h' },
+        { "port", required_argument, NULL, 'p' },
+        { "help", no_argument,       NULL, '?' },
+        { NULL, 0, NULL, 0 }
+    };
+    int opt;
+    while ((opt = getopt_long(argc, argv, "h:p:", long_options, NULL)) != -1) {
+        switch (opt) {
+        case 'h':
+            listen_host = optarg;
+            break;
+        case 'p': {
+            char *end;
+            long port = strtol(optarg, &end, 10);
+            if (*end || port < 1 || port > 65535) {
+                fprintf(stderr, "invalid port: %s\n", optarg);
+                return 1;
+            }
+            listen_port = (int)port;
+            break;
+        }
+        default:
+            usage(argv[0]);
+            return opt == '?' && optopt == 0 ? 0 : 1;
+        }
+    }
+    if (optind >= argc) {
+        usage(argv[0]);
+        return 1;
+    }
+
     loop = uv_default_loop();
 
     Scm_Init(GAUCHE_SIGNATURE);
     load_violet_module();
-    load_script(argc, argv);
+    load_script(argv[optind]);
     init_violet();
     setup_signal_handlers();
     uv_timer_init(loop, &timeout);
