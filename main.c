@@ -270,7 +270,7 @@ void load_violet_module()
 }
 
 static void usage(const char *prog) {
-    Scm_Printf(SCM_CURERR,
+    fprintf(stderr,
                "usage: %s [--host HOST] [--port PORT] infile\n"
                "  --host HOST  address to bind (default 0.0.0.0)\n"
                "  --port PORT  port to listen on (default %d)\n",
