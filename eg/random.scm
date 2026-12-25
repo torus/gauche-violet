@@ -115,4 +115,9 @@
                                                 nums))
                                  )))))))))
 
-(define-http-handler #/^\/static\// (file-handler))
+;; Serve only files under static/.  Without :root, the document root
+;; is the current directory and /static/../random.scm would expose
+;; the application source.
+(define-http-handler #/^\/static\/(.*)$/
+  (file-handler :root "static"
+                :path-trans (^[req] #"/~((request-path-rxmatch req) 1)")))
