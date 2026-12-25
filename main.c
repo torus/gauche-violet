@@ -13,7 +13,9 @@
 #include <gauche/static.h>
 
 #define DEFAULT_PORT 2222
-#define DEFAULT_BACKLOG 10
+#define DEFAULT_BACKLOG 128
+#define MAX_CONNECTIONS 1024
+#define IDLE_TIMEOUT_MS 30000
 
 uv_loop_t *loop;
 uv_timer_t timeout;
@@ -24,6 +26,8 @@ ScmObj dequeue_response_proc = SCM_UNDEFINED;
 ScmObj new_conn_proc = SCM_UNDEFINED;
 ScmObj read_proc = SCM_UNDEFINED;
 ScmObj write_done_proc = SCM_UNDEFINED;
+ScmObj disconnect_proc = SCM_UNDEFINED;
+static int num_connections = 0;
 
 void error_exit(ScmObj c)
 {
@@ -44,6 +48,37 @@ typedef struct {
     uv_stream_t *client;
 } write_req_t;
 
+typedef struct {
+    uv_tcp_t tcp;
+    uv_timer_t timer;
+    int closing;
+} client_t;
+
+static void on_client_close(uv_handle_t *handle) {
+    client_t *c = (client_t*)handle;
+    num_connections--;
+    free(c);
+}
+
+static void close_client(uv_stream_t *client) {
+    client_t *c = (client_t*)client;
+    if (c->closing) return;
+    c->closing = 1;
+    uv_timer_stop(&c->timer);
+    uv_close((uv_handle_t*)&c->timer, NULL);
+    /* Tell Scheme so it can drop the vsock and unblock its reader. */
+    ScmEvalPacket epak;
+    if (Scm_Apply(disconnect_proc, SCM_LIST1(SCM_MAKE_INT(client)), &epak) < 0) {
+        Scm_ReportError(epak.exception, SCM_TRUE);
+    }
+    uv_close((uv_handle_t*)client, on_client_close);
+}
+
+static void on_idle_timeout(uv_timer_t *timer) {
+    client_t *c = (client_t*)timer->data;
+    close_client((uv_stream_t*)&c->tcp);
+}
+
 void free_write_req(uv_write_t *req) {
     write_req_t *wr = (write_req_t*) req;
     free(wr->buf.base);
@@ -63,33 +98,35 @@ void echo_write(uv_write_t *req, int status) {
 
     ScmEvalPacket epak;
     if (Scm_Apply(write_done_proc, SCM_LIST1(SCM_MAKE_INT(client)), &epak) < 0) {
-        error_exit(epak.exception);
+        Scm_ReportError(epak.exception, SCM_TRUE);
     }
 }
 
 void echo_read(uv_stream_t *client, ssize_t nread, const uv_buf_t *buf) {
+    client_t *c = (client_t*)client;
     if (nread > 0) {
+        uv_timer_again(&c->timer);
         ScmEvalPacket epak;
         if (Scm_Apply(read_proc, SCM_LIST2(
                           SCM_MAKE_INT(client),
                           Scm_MakeString(buf->base, nread, -1, 0)),
                       &epak) < 0) {
-            error_exit(epak.exception);
+            Scm_ReportError(epak.exception, SCM_TRUE);
         }
-
-        return;
-    }
-    if (nread < 0) {
+    } else if (nread < 0) {
         if (nread != UV_EOF)
             Scm_Printf(SCM_CURERR, "Read error %s\n", uv_err_name(nread));
+        free(buf->base);
+        close_client(client);
+        return;
     }
-
     free(buf->base);
 }
 
 void alloc_buffer(uv_handle_t *handle, size_t suggested_size, uv_buf_t *buf) {
+    if (suggested_size > 65536) suggested_size = 65536;
     buf->base = (char*) malloc(suggested_size);
-    buf->len = suggested_size;
+    buf->len = buf->base ? suggested_size : 0;
 }
 
 void on_new_connection(uv_stream_t *server, int status) {
@@ -97,19 +134,24 @@ void on_new_connection(uv_stream_t *server, int status) {
         Scm_Printf(SCM_CURERR, "New connection error %s\n", uv_strerror(status));
         return;
     }
-
-    uv_tcp_t *client = (uv_tcp_t*) malloc(sizeof(uv_tcp_t));
-    uv_tcp_init(loop, client);
-    if (uv_accept(server, (uv_stream_t*) client) == 0) {
-        uv_read_start((uv_stream_t*) client, alloc_buffer, echo_read);
+    client_t *c = (client_t*) calloc(1, sizeof(client_t));
+    if (!c) return;
+    uv_tcp_init(loop, &c->tcp);
+    if (uv_accept(server, (uv_stream_t*) &c->tcp) != 0
+        || num_connections >= MAX_CONNECTIONS) {
+        uv_close((uv_handle_t*) &c->tcp, on_client_close);
+        num_connections++; /* balanced by on_client_close */
+        return;
     }
-    else {
-        uv_close((uv_handle_t*) client, NULL);
-    }
+    num_connections++;
+    uv_timer_init(loop, &c->timer);
+    c->timer.data = c;
+    uv_timer_start(&c->timer, on_idle_timeout, IDLE_TIMEOUT_MS, IDLE_TIMEOUT_MS);
+    uv_read_start((uv_stream_t*) &c->tcp, alloc_buffer, echo_read);
 
     ScmEvalPacket epak;
     if (Scm_Apply(new_conn_proc, SCM_NIL, &epak) < 0) {
-        error_exit(epak.exception);
+        Scm_ReportError(epak.exception, SCM_TRUE);
     }
 }
 
@@ -124,7 +166,11 @@ void write_response(ScmObj body)
     memcpy(string, SCM_STRING_BODY_START(content), size);
     req->buf = uv_buf_init(string, size);
     req->client = client;
-    uv_write((uv_write_t*) req, client, &req->buf, 1, echo_write);
+    if (((client_t*)client)->closing
+        || uv_write((uv_write_t*) req, client, &req->buf, 1, echo_write) < 0) {
+        /* Still report write-done so Scheme can release the vsock. */
+        echo_write((uv_write_t*) req, UV_ECANCELED);
+    }
 }
 
 void handle_response(uv_idle_t* handle) {
@@ -146,7 +192,7 @@ void handle_response(uv_idle_t* handle) {
                 write_response(body);
             } else if (!strcmp("close", tag)) {
                 uv_stream_t *client = (uv_stream_t*)SCM_INT_VALUE(SCM_CAR(body));
-                uv_close((uv_handle_t*)client, NULL);
+                close_client(client);
             } else {
                 Scm_Printf(SCM_CURERR, "handle_response: unknown tag %s\n", tag);
                 abort();
@@ -206,6 +252,7 @@ void load_violet_module()
     SCM_BIND_PROC(new_conn_proc,         "violet-on-new-connection", violet_mod);
     SCM_BIND_PROC(read_proc,             "violet-on-read",           violet_mod);
     SCM_BIND_PROC(write_done_proc,       "violet-on-write-done",     violet_mod);
+    SCM_BIND_PROC(disconnect_proc,       "violet-on-disconnect",     violet_mod);
     SCM_BIND_PROC(dequeue_response_proc, "violet-dequeue-response!", violet_mod);
     SCM_DEFINE(violet_mod, "*violet-version*", SCM_MAKE_STR(VERSION));
 }

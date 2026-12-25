@@ -15,6 +15,7 @@
           violet-on-read
           violet-on-new-connection
           violet-on-write-done
+          violet-on-disconnect
           violet-dequeue-response!
           violet-async)
 )
@@ -52,14 +53,26 @@
 (define (close-stream vsock)
   (push-task! `(close ,(slot-ref vsock 'client))))
 
+(define (violet-on-disconnect client)
+  (enqueue-task!
+   (^[] (let ((entry (hash-table-get *client-vsock-table* client #f)))
+          (when entry
+            (hash-table-delete! *client-vsock-table* client)
+            ;; Closing the pipe gives makiki's reader EOF so its
+            ;; thread can finish instead of blocking forever.
+            (guard (exc [else #f]) (close-output-port (car (list-ref entry 2))))
+            (guard (exc [else #f]) (close-output-port (cadr (list-ref entry 2)))))))))
+
 (define (violet-on-write-done client)
-  (let ((vsock (car (hash-table-get *client-vsock-table* client))))
+  (let ((entry (hash-table-get *client-vsock-table* client #f)))
+    (when entry
+      (let ((vsock (car entry)))
     (enqueue-task!
      (^[] (dec-writes! vsock)
        (when (and (ref vsock 'closed?)
                   (zero? (slot-ref vsock 'remaining-writes)))
          (hash-table-delete! *client-vsock-table* client)
-         (close-stream vsock))))))
+         (close-stream vsock))))))))
 
 (define (make-output-port client)
   (define (respond-to-client str)
@@ -85,7 +98,7 @@
                                 (display buf (car inlets))
                                 (flush (car inlets))))))
       (hash-table-put! *client-vsock-table*
-                       client (list vsock input-proc))
+                       client (list vsock input-proc inlets))
       (input-proc buf)
 
       (thread-start!
