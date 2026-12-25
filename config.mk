@@ -1,5 +1,5 @@
 # Violet version
-VERSION = 0.4.0
+VERSION = 1.0.0
 
 # paths
 PREFIX = /usr/local

@@ -6,7 +6,7 @@ WORKDIR /work
 RUN curl -L -O https://github.com/torus/gauche-rheingau/releases/download/v0.1.1/rheingau-0.1.1.tgz
 RUN gauche-package install rheingau-*.tgz
 
-RUN curl -L -O https://github.com/torus/gauche-violet/releases/download/v0.4.0/violet-0.4.0.tar.gz
+RUN curl -L -O https://github.com/torus/gauche-violet/releases/download/v1.0.0/violet-1.0.0.tar.gz
 RUN pwd && ls && tar xvfz v*.tar.gz
 
 WORKDIR /code
