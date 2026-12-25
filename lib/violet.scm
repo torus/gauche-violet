@@ -24,8 +24,12 @@
 
 (define *task-queue* (make-mtqueue))
 
+(define *max-queued-tasks* 10000)
+
 (define (enqueue-task! proc)
-  (enqueue! *task-queue* proc))
+  ;; Drop work rather than growing without bound under overload.
+  (when (< (queue-length *task-queue*) *max-queued-tasks*)
+    (enqueue! *task-queue* proc)))
 
 (define (violet-init)
   (print #"Initializing Violet ~|*violet-version*|...")
@@ -87,10 +91,11 @@
     )
   (make <virtual-output-port> :puts respond-to-client :close close))
 
-(define (add-vsock! client buf)
+(define (add-vsock! client buf peer)
   (let-values (((inlets outlets) (make-pipe)))
     (let* ((vsock (make <violet-socket>
                     :client client
+                    :peer peer
                     :input-port (car outlets)
                     :output-port (make-output-port client)))
            (input-proc (^[buf]
@@ -107,20 +112,21 @@
           (guard (exc [else (report-error exc)])
                  (with-module makiki (handle-client #f vsock)))))))))
 
-(define (violet-on-read client buf)
+(define (violet-on-read client buf peer)
   (let ([bufcopy (string-copy buf)])
     (enqueue-task!
      (^[]
   (let ([vsock-and-proc (hash-table-get *client-vsock-table* client #f)])
     (if vsock-and-proc
         ((cadr vsock-and-proc) bufcopy)
-        (add-vsock! client bufcopy)))))))
+        (add-vsock! client bufcopy peer)))))))
 
 (define-class <violet-socket> (<connection>)
   ((client :init-value #f :init-keyword :client)
    (input-port :init-value #f :init-keyword :input-port)
    (output-port :init-value #f :init-keyword :output-port)
-   (addr :init-value (car (make-sockaddrs "localhost" 2222)))
+   (peer :init-value #f :init-keyword :peer)
+   (addr :init-value #f)
    (closed? :init-value #f)
    (remaining-writes :init-value 0)))
 
@@ -140,9 +146,15 @@
   (slot-ref vsock 'output-port))
 
 (define-method connection-peer-address ((vsock <violet-socket>))
-  (slot-ref vsock 'addr))
+  (or (slot-ref vsock 'addr)
+      (let ((peer (slot-ref vsock 'peer)))
+        (and peer
+             (rxmatch-let (#/^(.*):([0-9]+)$/ peer) (_ host port)
+               (let ((addr (car (make-sockaddrs host (string->number port)))))
+                 (slot-set! vsock 'addr addr)
+                 addr))))))
 (define-method connection-self-address ((vsock <violet-socket>))
-  (slot-ref vsock 'addr))
+  (connection-peer-address vsock))
 
 (define-method connection-close ((vsock <violet-socket>))
   (if (ref vsock 'closed?)
@@ -155,8 +167,9 @@
 
 (define *task-id* 0)
 (define (push-task! task)
-  (inc! *task-id*)
-  (enqueue! *response-queue* (cons *task-id* task)))
+  (when (< (queue-length *response-queue*) *max-queued-tasks*)
+    (inc! *task-id*)
+    (enqueue! *response-queue* (cons *task-id* task))))
 
 ;;;;;
 

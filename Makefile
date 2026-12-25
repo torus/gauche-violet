@@ -53,9 +53,16 @@ install: all $(MAKIKI)
 	sed "s/VERSION/$(VERSION)/g" < violet.1 > $(MANPREFIX)/man1/violet.1
 	chmod 644 $(MANPREFIX)/man1/violet.1
 
+# Pinned to a specific commit and verified, so a moved branch or a
+# compromised download cannot silently change the code we install.
+MAKIKI_COMMIT = 8d5161df57840cade698e0f5dbb4ef884274214a
+MAKIKI_SHA256 = 8c662a910689288e51a6cd51ddd39b7555f4ad7ef88f155ad1c85f9f9982d828
+
 $(MAKIKI):
 	mkdir -p $(LIBDIR)
-	curl -o $@ https://raw.githubusercontent.com/shirok/Gauche-makiki/use-connection/makiki.scm
+	curl -fsSL -o $@.tmp https://raw.githubusercontent.com/shirok/Gauche-makiki/$(MAKIKI_COMMIT)/makiki.scm
+	echo "$(MAKIKI_SHA256)  $@.tmp" | sha256sum -c -
+	mv $@.tmp $@
 
 uninstall:
 	rm -f $(PREFIX)/bin/violet

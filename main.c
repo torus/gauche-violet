@@ -51,14 +51,29 @@ typedef struct {
     uv_stream_t *client;
 } write_req_t;
 
-typedef struct {
+typedef struct client_s {
     uv_tcp_t tcp;
     uv_timer_t timer;
     int closing;
+    long id;                 /* opaque id handed to Scheme */
+    char peer[64];           /* "ip:port" of the remote end */
+    struct client_s *next;
 } client_t;
+
+static client_t *clients = NULL;
+static long next_client_id = 1;
+
+static client_t *find_client(long id) {
+    for (client_t *c = clients; c; c = c->next)
+        if (c->id == id) return c;
+    return NULL;
+}
 
 static void on_client_close(uv_handle_t *handle) {
     client_t *c = (client_t*)handle;
+    client_t **pp = &clients;
+    while (*pp && *pp != c) pp = &(*pp)->next;
+    if (*pp) *pp = c->next;
     num_connections--;
     free(c);
 }
@@ -71,7 +86,7 @@ static void close_client(uv_stream_t *client) {
     uv_close((uv_handle_t*)&c->timer, NULL);
     /* Tell Scheme so it can drop the vsock and unblock its reader. */
     ScmEvalPacket epak;
-    if (Scm_Apply(disconnect_proc, SCM_LIST1(SCM_MAKE_INT(client)), &epak) < 0) {
+    if (Scm_Apply(disconnect_proc, SCM_LIST1(SCM_MAKE_INT(c->id)), &epak) < 0) {
         Scm_ReportError(epak.exception, SCM_TRUE);
     }
     uv_close((uv_handle_t*)client, on_client_close);
@@ -90,17 +105,17 @@ void free_write_req(uv_write_t *req) {
 
 void echo_write(uv_write_t *req, int status) {
     write_req_t *wr = (write_req_t*)req;
-    uv_stream_t *client = wr->client;
+    client_t *c = (client_t*)wr->client;
 
     if (status) {
-        Scm_Printf(SCM_CURERR, "Write error [client: %p] %s\n",
-                   wr->client, uv_strerror(status));
+        Scm_Printf(SCM_CURERR, "Write error [client: %ld] %s\n",
+                   c->id, uv_strerror(status));
     }
 
     free_write_req(req);
 
     ScmEvalPacket epak;
-    if (Scm_Apply(write_done_proc, SCM_LIST1(SCM_MAKE_INT(client)), &epak) < 0) {
+    if (Scm_Apply(write_done_proc, SCM_LIST1(SCM_MAKE_INT(c->id)), &epak) < 0) {
         Scm_ReportError(epak.exception, SCM_TRUE);
     }
 }
@@ -110,9 +125,10 @@ void echo_read(uv_stream_t *client, ssize_t nread, const uv_buf_t *buf) {
     if (nread > 0) {
         uv_timer_again(&c->timer);
         ScmEvalPacket epak;
-        if (Scm_Apply(read_proc, SCM_LIST2(
-                          SCM_MAKE_INT(client),
-                          Scm_MakeString(buf->base, nread, -1, 0)),
+        if (Scm_Apply(read_proc, SCM_LIST3(
+                          SCM_MAKE_INT(c->id),
+                          Scm_MakeString(buf->base, nread, -1, 0),
+                          SCM_MAKE_STR(c->peer)),
                       &epak) < 0) {
             Scm_ReportError(epak.exception, SCM_TRUE);
         }
@@ -147,6 +163,28 @@ void on_new_connection(uv_stream_t *server, int status) {
         return;
     }
     num_connections++;
+    c->id = next_client_id++;
+    c->next = clients;
+    clients = c;
+    {
+        struct sockaddr_storage peer;
+        int len = sizeof(peer);
+        c->peer[0] = '\0';
+        if (uv_tcp_getpeername(&c->tcp, (struct sockaddr*)&peer, &len) == 0) {
+            char ip[46];
+            int port = 0;
+            if (peer.ss_family == AF_INET) {
+                uv_ip4_name((struct sockaddr_in*)&peer, ip, sizeof(ip));
+                port = ntohs(((struct sockaddr_in*)&peer)->sin_port);
+            } else if (peer.ss_family == AF_INET6) {
+                uv_ip6_name((struct sockaddr_in6*)&peer, ip, sizeof(ip));
+                port = ntohs(((struct sockaddr_in6*)&peer)->sin6_port);
+            } else {
+                strcpy(ip, "unknown");
+            }
+            snprintf(c->peer, sizeof(c->peer), "%s:%d", ip, port);
+        }
+    }
     uv_timer_init(loop, &c->timer);
     c->timer.data = c;
     uv_timer_start(&c->timer, on_idle_timeout, IDLE_TIMEOUT_MS, IDLE_TIMEOUT_MS);
@@ -160,7 +198,9 @@ void on_new_connection(uv_stream_t *server, int status) {
 
 void write_response(ScmObj body)
 {
-    uv_stream_t *client = (uv_stream_t*)SCM_INT_VALUE(SCM_CAR(body));
+    client_t *c = find_client(SCM_INT_VALUE(SCM_CAR(body)));
+    if (!c) return; /* client already gone */
+    uv_stream_t *client = (uv_stream_t*)&c->tcp;
     const ScmStringBody* content = SCM_STRING_BODY(SCM_CADR(body));
     write_req_t *req = (write_req_t*) malloc(sizeof(write_req_t));
     int size = SCM_STRING_BODY_SIZE(content);
@@ -169,7 +209,7 @@ void write_response(ScmObj body)
     memcpy(string, SCM_STRING_BODY_START(content), size);
     req->buf = uv_buf_init(string, size);
     req->client = client;
-    if (((client_t*)client)->closing
+    if (c->closing
         || uv_write((uv_write_t*) req, client, &req->buf, 1, echo_write) < 0) {
         /* Still report write-done so Scheme can release the vsock. */
         echo_write((uv_write_t*) req, UV_ECANCELED);
@@ -194,8 +234,8 @@ void handle_response(uv_idle_t* handle) {
             if (!strcmp("res", tag)) {
                 write_response(body);
             } else if (!strcmp("close", tag)) {
-                uv_stream_t *client = (uv_stream_t*)SCM_INT_VALUE(SCM_CAR(body));
-                close_client(client);
+                client_t *c = find_client(SCM_INT_VALUE(SCM_CAR(body)));
+                if (c) close_client((uv_stream_t*)&c->tcp);
             } else {
                 Scm_Printf(SCM_CURERR, "handle_response: unknown tag %s\n", tag);
                 abort();
