@@ -1,6 +1,6 @@
 FROM practicalscheme/gauche:0.9.15
 
-RUN apt-get update && apt-get install -y --no-install-recommends libuv1 libuv1-dev && rm -rf /var/lib/apt/lists/*
+RUN rm -rf /var/lib/apt/lists/* && apt-get update && apt-get install -y --no-install-recommends libuv1 libuv1-dev && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /work
 RUN curl -L -O https://github.com/torus/gauche-rheingau/releases/download/v0.1.1/rheingau-0.1.1.tgz
