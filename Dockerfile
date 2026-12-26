@@ -5,7 +5,7 @@ FROM practicalscheme/gauche:0.9.15
 ARG LIBUV_VERSION=1.48.0
 ARG LIBUV_SHA256=7f1db8ac368d89d1baf163bac1ea5fe5120697a73910c8ae6b2fffb3551d59fb
 RUN curl -fsSL -o /tmp/libuv.tar.gz \
-      https://github.com/libuv/libuv/archive/refs/tags/v${LIBUV_VERSION}.tar.gz \
+      https://dist.libuv.org/dist/v${LIBUV_VERSION}/libuv-v${LIBUV_VERSION}.tar.gz \
  && echo "${LIBUV_SHA256}  /tmp/libuv.tar.gz" | sha256sum -c - \
  && tar xzf /tmp/libuv.tar.gz -C /tmp \
  && cd /tmp/libuv-${LIBUV_VERSION} \
