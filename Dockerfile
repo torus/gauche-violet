@@ -1,9 +1,16 @@
 FROM practicalscheme/gauche:0.9.15
 
-# The base image tracks Debian testing, whose package index can
-# point at already-removed .deb files; use the stable suite instead.
-RUN sed -i 's/testing/trixie/g' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null; \
-    rm -rf /var/lib/apt/lists/* && apt-get update && apt-get install -y --no-install-recommends libuv1 libuv1-dev && rm -rf /var/lib/apt/lists/*
+# Build libuv from source: the base image tracks Debian testing,
+# whose apt index can point at already-removed .deb files.
+ARG LIBUV_VERSION=1.48.0
+ARG LIBUV_SHA256=7f1db8ac368d89d1baf163bac1ea5fe5120697a73910c8ae6b2fffb3551d59fb
+RUN curl -fsSL -o /tmp/libuv.tar.gz \
+      https://github.com/libuv/libuv/archive/refs/tags/v${LIBUV_VERSION}.tar.gz \
+ && echo "${LIBUV_SHA256}  /tmp/libuv.tar.gz" | sha256sum -c - \
+ && tar xzf /tmp/libuv.tar.gz -C /tmp \
+ && cd /tmp/libuv-${LIBUV_VERSION} \
+ && ./autogen.sh && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install \
+ && ldconfig && rm -rf /tmp/libuv.tar.gz /tmp/libuv-${LIBUV_VERSION}
 
 WORKDIR /work
 RUN curl -L -O https://github.com/torus/gauche-rheingau/releases/download/v0.1.1/rheingau-0.1.1.tgz
