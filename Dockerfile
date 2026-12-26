@@ -8,9 +8,9 @@ RUN curl -fsSL -o /tmp/libuv.tar.gz \
       https://dist.libuv.org/dist/v${LIBUV_VERSION}/libuv-v${LIBUV_VERSION}.tar.gz \
  && echo "${LIBUV_SHA256}  /tmp/libuv.tar.gz" | sha256sum -c - \
  && tar xzf /tmp/libuv.tar.gz -C /tmp \
- && cd /tmp/libuv-${LIBUV_VERSION} \
+ && cd /tmp/libuv-v${LIBUV_VERSION} \
  && ./autogen.sh && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install \
- && ldconfig && rm -rf /tmp/libuv.tar.gz /tmp/libuv-${LIBUV_VERSION}
+ && ldconfig && rm -rf /tmp/libuv.tar.gz /tmp/libuv-v${LIBUV_VERSION}
 
 WORKDIR /work
 RUN curl -L -O https://github.com/torus/gauche-rheingau/releases/download/v0.1.1/rheingau-0.1.1.tgz
