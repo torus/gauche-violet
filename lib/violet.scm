@@ -26,10 +26,18 @@
 
 (define *max-queued-tasks* 10000)
 
+;; Follow-up work for something already in progress (disconnects,
+;; write completions, resumed continuations).  Never dropped: losing
+;; it would leak threads or leave connections open.  Its volume is
+;; bounded by the connections and writes already admitted.
 (define (enqueue-task! proc)
-  ;; Drop work rather than growing without bound under overload.
-  (when (< (queue-length *task-queue*) *max-queued-tasks*)
-    (enqueue! *task-queue* proc)))
+  (enqueue! *task-queue* proc))
+
+;; New work (incoming data, violet-async).  Returns #f instead of
+;; queueing when the queue is full, so the caller can shed load.
+(define (try-enqueue-task! proc)
+  (and (< (queue-length *task-queue*) *max-queued-tasks*)
+       (begin (enqueue! *task-queue* proc) #t)))
 
 (define (violet-init)
   (print #"Initializing Violet ~|*violet-version*|...")
@@ -83,8 +91,16 @@
     (let ((vsock-and-proc (hash-table-get *client-vsock-table* client #f)))
       ;; do nothing if the client was already disconnected.
       (when vsock-and-proc
-        (inc-writes! (car vsock-and-proc))
-        (push-task! `(res ,client ,str)))))
+        (let ((vsock (car vsock-and-proc)))
+          ;; Once a chunk has been dropped, sending the rest would
+          ;; deliver a corrupted response.
+          (unless (slot-ref vsock 'overflowed?)
+            (inc-writes! vsock)
+            (unless (try-push-task! `(res ,client ,str))
+              ;; Response queue full: close the connection instead.
+              (dec-writes! vsock)
+              (slot-set! vsock 'overflowed? #t)
+              (push-task! `(close ,client))))))))
 
   (define (close)
     ;; Do nothing here. The socket will be closed after all the tasks are done.
@@ -112,9 +128,11 @@
           (guard (exc [else (report-error exc)])
                  (with-module makiki (handle-client #f vsock)))))))))
 
+;; Returns #f when the task queue is full; the caller then closes
+;; the connection rather than lose part of the request.
 (define (violet-on-read client buf peer)
   (let ([bufcopy (string-copy buf)])
-    (enqueue-task!
+    (try-enqueue-task!
      (^[]
   (let ([vsock-and-proc (hash-table-get *client-vsock-table* client #f)])
     (if vsock-and-proc
@@ -128,6 +146,7 @@
    (peer :init-value #f :init-keyword :peer)
    (addr :init-value #f)
    (closed? :init-value #f)
+   (overflowed? :init-value #f)
    (remaining-writes :init-value 0)))
 
 
@@ -166,10 +185,15 @@
   )
 
 (define *task-id* 0)
+;; Control messages such as close: never dropped.
 (define (push-task! task)
-  (when (< (queue-length *response-queue*) *max-queued-tasks*)
-    (inc! *task-id*)
-    (enqueue! *response-queue* (cons *task-id* task))))
+  (inc! *task-id*)
+  (enqueue! *response-queue* (cons *task-id* task)))
+
+;; Response data: returns #f instead of queueing when the queue is full.
+(define (try-push-task! task)
+  (and (< (queue-length *response-queue*) *max-queued-tasks*)
+       (begin (push-task! task) #t)))
 
 ;;;;;
 
@@ -188,7 +212,7 @@
                (yield)))))
 
 (define (violet-async func)
-  (enqueue-task!
+  (try-enqueue-task!
    (^[]
      (call/cc (lambda (yield)
                 (func (await yield)))))))
