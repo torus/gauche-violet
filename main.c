@@ -78,18 +78,28 @@ static void on_client_close(uv_handle_t *handle) {
     free(c);
 }
 
+/* The timer lives inside client_t, so the TCP handle (whose close
+ * callback frees client_t) may only be closed once the timer is fully
+ * closed.  libuv runs close callbacks in reverse order of uv_close(),
+ * so closing both at once would free the timer before libuv is done
+ * with it. */
+static void on_timer_close(uv_handle_t *handle) {
+    client_t *c = (client_t*)handle->data;
+    uv_close((uv_handle_t*)&c->tcp, on_client_close);
+}
+
 static void close_client(uv_stream_t *client) {
     client_t *c = (client_t*)client;
     if (c->closing) return;
     c->closing = 1;
+    uv_read_stop(client);
     uv_timer_stop(&c->timer);
-    uv_close((uv_handle_t*)&c->timer, NULL);
     /* Tell Scheme so it can drop the vsock and unblock its reader. */
     ScmEvalPacket epak;
     if (Scm_Apply(disconnect_proc, SCM_LIST1(SCM_MAKE_INT(c->id)), &epak) < 0) {
         Scm_ReportError(epak.exception, SCM_TRUE);
     }
-    uv_close((uv_handle_t*)client, on_client_close);
+    uv_close((uv_handle_t*)&c->timer, on_timer_close);
 }
 
 static void on_idle_timeout(uv_timer_t *timer) {
@@ -127,10 +137,18 @@ void echo_read(uv_stream_t *client, ssize_t nread, const uv_buf_t *buf) {
         ScmEvalPacket epak;
         if (Scm_Apply(read_proc, SCM_LIST3(
                           SCM_MAKE_INT(c->id),
-                          Scm_MakeString(buf->base, nread, -1, 0),
+                          /* COPYING: buf is freed below, but Scheme
+                           * keeps the string for the task thread. */
+                          Scm_MakeString(buf->base, nread, -1,
+                                         SCM_STRING_COPYING),
                           SCM_MAKE_STR(c->peer)),
                       &epak) < 0) {
             Scm_ReportError(epak.exception, SCM_TRUE);
+        } else if (SCM_FALSEP(epak.results[0])) {
+            /* Task queue full: dropping this chunk would corrupt the
+             * request, so drop the connection instead. */
+            Scm_Printf(SCM_CURERR, "Task queue full, closing client %ld\n", c->id);
+            close_client(client);
         }
     } else if (nread < 0) {
         if (nread != UV_EOF)
